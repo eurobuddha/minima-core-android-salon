@@ -47,6 +47,10 @@ public class UntrustedInputTest {
                 .put("mime", "image/png").put("size", size).put("chunks", ids).toString();
         return extra == null ? m : m.substring(0, m.length() - 1) + "," + extra + "}";
     }
+    /** Mocks every ImageLoader.openChecked overload on this thread (other methods run for real). */
+    static MockedStatic<ImageLoader> opening(org.mockito.stubbing.Answer<HttpURLConnection> conn) {
+        return mockStatic(ImageLoader.class, inv -> inv.getMethod().getName().equals("openChecked") ? conn.answer(inv) : inv.callRealMethod());
+    }
     /** Intercepts every RelayBlob.getChunk overload (0.11.46 has one, 0.11.47 two) on this thread. */
     static MockedStatic<RelayBlob> chunks(Callable<byte[]> each, int[] count) {
         return mockStatic(RelayBlob.class, inv -> {
@@ -121,8 +125,7 @@ public class UntrustedInputTest {
             HttpURLConnection c = mock(HttpURLConnection.class);
             when(c.getResponseCode()).thenReturn(200);
             when(c.getInputStream()).thenReturn(new ByteArrayInputStream(body));
-            try (MockedStatic<ImageLoader> img = mockStatic(ImageLoader.class, CALLS_REAL_METHODS)) {
-                img.when(() -> ImageLoader.openChecked(anyString(), anyInt())).thenReturn(c);
+            try (MockedStatic<ImageLoader> img = opening(i -> c)) {
                 return raw.invoke(activity, "https://host.example/profile.json");
             }
         });
@@ -134,12 +137,12 @@ public class UntrustedInputTest {
         assertNoError(r); assertNull(r);
     }
 
-    /** Coverage for 0.11.46's HTTP cap: a profile over KeetsRef.JSON_LIMIT is refused, not cut. */
-    @Test public void httpProfileCapIsTheKeetsLimit() throws Exception {
+    /** The HTTP cap is the viewer limit the publisher also keeps to: over it is refused, not cut. */
+    @Test public void httpProfileCapIsTheViewerLimit() throws Exception {
         String head = "{\"a\":\"", tail = "\"}";
-        byte[] atCap = (head + "x".repeat(KeetsRef.JSON_LIMIT - head.length() - tail.length()) + tail).getBytes(StandardCharsets.UTF_8);
-        byte[] over = (head + "x".repeat(KeetsRef.JSON_LIMIT + 1 - head.length() - tail.length()) + tail).getBytes(StandardCharsets.UTF_8);
-        assertEquals(KeetsRef.JSON_LIMIT, atCap.length);
+        byte[] atCap = (head + "x".repeat(ProfileSize.MAX_BYTES - head.length() - tail.length()) + tail).getBytes(StandardCharsets.UTF_8);
+        byte[] over = (head + "x".repeat(ProfileSize.MAX_BYTES + 1 - head.length() - tail.length()) + tail).getBytes(StandardCharsets.UTF_8);
+        assertEquals(ProfileSize.MAX_BYTES, atCap.length);
         assertTrue(fetchProfile(atCap) instanceof JSONObject);
         assertNull(fetchProfile(over));
     }
@@ -215,8 +218,7 @@ public class UntrustedInputTest {
         Object r2 = onSmallStack(() -> {
             HttpURLConnection c = mock(HttpURLConnection.class);
             when(c.getInputStream()).thenThrow(new OutOfMemoryError("probe"));
-            try (MockedStatic<ImageLoader> img = mockStatic(ImageLoader.class, CALLS_REAL_METHODS)) {
-                img.when(() -> ImageLoader.openChecked(anyString(), anyInt())).thenReturn(c);
+            try (MockedStatic<ImageLoader> img = opening(i -> c)) {
                 return cached.invoke(null, null, "https://host.example/a.png");
             }
         });
@@ -249,6 +251,8 @@ public class UntrustedInputTest {
     @Test public void relayResolveHasATotalDeadline() throws Exception {
         try { Field f = RelayResolver.class.getDeclaredField("relayBudgetMs"); f.setAccessible(true); f.set(null, 400L); }
         catch (NoSuchFieldException absent) { /* 0.11.46: no budget, the count below shows it */ }
+        try { Field f = ProfileSize.class.getDeclaredField("readBudgetMs"); f.setAccessible(true); f.set(null, 400L); }
+        catch (NoSuchFieldException | NoClassDefFoundError absent) { /* before 0.11.48 the relay budget governed profiles */ }
         try {
             int[] fetched = {0};
             Object r = onSmallStack(() -> {
@@ -261,6 +265,8 @@ public class UntrustedInputTest {
         } finally {
             try { Field f = RelayResolver.class.getDeclaredField("relayBudgetMs"); f.setAccessible(true); f.set(null, 60_000L); }
             catch (NoSuchFieldException absent) { }
+            try { Field f = ProfileSize.class.getDeclaredField("readBudgetMs"); f.setAccessible(true); f.set(null, 30_000L); }
+            catch (NoSuchFieldException | NoClassDefFoundError absent) { }
         }
     }
 

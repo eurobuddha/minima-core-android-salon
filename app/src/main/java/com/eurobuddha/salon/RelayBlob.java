@@ -47,13 +47,15 @@ final class RelayBlob {
      *  host check (no loopback, private or link-local hosts, every redirect re-checked) and
      *  stops reading at {@code deadline} (System.nanoTime) or {@link #MAX_RESPONSE} bytes. */
     static byte[] getChunk(String relayBase, String chunkid, long deadline) throws Exception {
-        HttpURLConnection conn = ImageLoader.openChecked(trimSlash(relayBase) + "/blob/" + chunkid, 3);
-        if (conn == null) throw new Exception("relay host refused or unreachable");
+        HttpURLConnection conn = ImageLoader.openChecked(trimSlash(relayBase) + "/blob/" + chunkid, 3, deadline);
+        if (conn == null) throw new Exception("relay host refused, unreachable or too slow");
+        java.util.concurrent.ScheduledFuture<?> dog = ImageLoader.disconnectAt(conn, deadline);
         try {
             int code = conn.getResponseCode();
             if (code != 200) throw new Exception("HTTP " + code);
             try (InputStream in = conn.getInputStream()) { return KeetsLink.read(in, MAX_RESPONSE, deadline); }
         } finally {
+            dog.cancel(false);
             conn.disconnect();
         }
     }

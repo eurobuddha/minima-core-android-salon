@@ -31,6 +31,7 @@ final class SalonRegistry {
 
     static final String SALON_ADDRESS = "0x53414C4F4E";   // "SALON"
     private static final String DUST = "0.0000000001";     // tiny announce coin
+    static final int MAX_URL_CHARS = 2_048, MAX_HANDLE_CHARS = 64;
 
     // Bounded windows (pandapools PoolCovenant parity). Invariant: SCAN > FRESH, so a
     // replacement beacon confirms into the discovery window before the old one leaves it.
@@ -184,8 +185,14 @@ final class SalonRegistry {
                     }
                 }
                 if (tid.isEmpty() || seen.contains(tid)) continue;
+                // Refuse (never cut) an oversized pointer; an older valid record for the same
+                // tokenid can still be used, so it isn't marked seen. Hex length is checked
+                // first so a huge value is never decoded.
+                if (urlH.length() > 2 + 2 * 4 * MAX_URL_CHARS || hH.length() > 2 + 2 * 4 * MAX_HANDLE_CHARS) continue;
+                String url = unhex(urlH), handle = unhex(hH);
+                if (url.length() > MAX_URL_CHARS || handle.length() > MAX_HANDLE_CHARS) continue;
                 seen.add(tid);
-                out.add(new Entry(tid, unhex(urlH), unhex(hH)));
+                out.add(new Entry(tid, url, handle));
             }
         }
         return out;

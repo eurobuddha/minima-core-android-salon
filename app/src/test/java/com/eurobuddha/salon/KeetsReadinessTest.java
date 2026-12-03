@@ -44,7 +44,7 @@ public class KeetsReadinessTest {
             MockedConstruction<Handler> handlers=mockConstruction(Handler.class,(h,c)->when(h.post(any())).thenAnswer(i->{((Runnable)i.getArgument(0)).run();return true;}));
             MockedConstruction<KeetsLink.Session> sessions=mockConstruction(KeetsLink.Session.class,(session,c)->{
                 assertEquals(11006,c.arguments().get(0));assertEquals(token,c.arguments().get(1));assertEquals(drive,c.arguments().get(2));
-                when(session.request(eq("GET"),eq("/info"),isNull(),eq(4096))).thenReturn(info.toString().getBytes(StandardCharsets.UTF_8));
+                when(session.request(eq("GET"),eq("/info"),isNull(),eq(4096),anyLong())).thenReturn(info.toString().getBytes(StandardCharsets.UTF_8));   // setup is deadline-bounded
             })) {
             loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));uris.when(()->Uri.parse("content://node/token")).thenReturn(uri);
             KeetsLink.connect(context,api);

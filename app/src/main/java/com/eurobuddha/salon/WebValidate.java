@@ -2,15 +2,17 @@ package com.eurobuddha.salon;
 
 import android.app.Activity;
 
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Web-validation check (matches the official Minima wallet and NFTwallet's WebValidate): a
@@ -23,45 +25,62 @@ public final class WebValidate {
 
     private static final ConcurrentHashMap<String, Boolean> CACHE = new ConcurrentHashMap<>();
     private static final Set<String> INFLIGHT = Collections.synchronizedSet(new HashSet<>());
-    private static final java.util.concurrent.ExecutorService EXEC =
-            java.util.concurrent.Executors.newFixedThreadPool(2);
+    /** Longest webvalidate URL checked; longer ones count as not validated. */
+    static final int MAX_URL_CHARS = 2_048;
+    static final int MAX_QUEUED = 32;
+    /** Two workers, at most {@link #MAX_QUEUED} waiting. On overflow the OLDEST waiting check
+     *  is dropped (and may be asked for again), so a page full of strangers can't grow it. */
+    static final ThreadPoolExecutor EXEC = new ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(MAX_QUEUED), (task, pool) -> {
+                if (pool.isShutdown()) return;
+                Runnable oldest = pool.getQueue().poll();
+                if (oldest instanceof Check) INFLIGHT.remove(((Check) oldest).key);
+                pool.execute(task);
+            });
 
     private WebValidate() {}
 
     /** TRUE validated, FALSE not / failed, null not checked yet. */
     public static Boolean status(String tokenid) { return CACHE.get(norm(tokenid)); }
 
+    private static final class Check implements Runnable {
+        final String key; final Runnable body;
+        Check(String key, Runnable body) { this.key = key; this.body = body; }
+        @Override public void run() { body.run(); }
+    }
+
     /** Kick off a check if we haven't already; runs onDone on the UI thread when a fresh result lands. */
     public static void ensure(final Activity act, final String tokenid,
                               final String webvalidateUrl, final Runnable onDone) {
         final String k = norm(tokenid);
         if (CACHE.containsKey(k)) return;
-        if (webvalidateUrl == null || webvalidateUrl.trim().isEmpty()) { CACHE.put(k, Boolean.FALSE); return; }
+        if (webvalidateUrl == null || webvalidateUrl.trim().isEmpty() || webvalidateUrl.length() > MAX_URL_CHARS) {
+            CACHE.put(k, Boolean.FALSE); return;
+        }
         if (!INFLIGHT.add(k)) return;
-        EXEC.execute(() -> {
+        EXEC.execute(new Check(k, () -> {
             boolean ok = fetchContains(webvalidateUrl.trim(), tokenid);
             CACHE.put(k, ok);
             INFLIGHT.remove(k);
             if (onDone != null) act.runOnUiThread(() -> { if (!act.isDestroyed()) onDone.run(); });
-        });
+        }));
     }
 
+    /** True if the page at {@code url} contains the token id. Every redirect hop is host-checked
+     *  (ImageLoader.openChecked), the body is capped at 256 KB, and the whole check ends within
+     *  20 s even against a host that drips bytes. */
     private static boolean fetchContains(String url, String tokenid) {
         HttpURLConnection c = null;
+        java.util.concurrent.ScheduledFuture<?> dog = null;
         try {
             if (!url.startsWith("http")) return false;
-            if (isBlockedHost(new URL(url).getHost())) return false;   // no loopback/LAN webvalidate targets
-            c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(8000);
-            c.setReadTimeout(10000);
-            c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("User-Agent", "Atelier");
-            if (c.getResponseCode() != 200) return false;
+            long deadline = System.nanoTime() + 20_000_000_000L;
+            c = ImageLoader.openChecked(url, 3, deadline);
+            if (c == null || c.getResponseCode() != 200) return false;
+            dog = ImageLoader.disconnectAt(c, deadline);
             String body;
-            try (InputStream in = c.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[8192]; int n; int total = 0;
-                while ((n = in.read(buf)) > 0 && total < 262144) { bos.write(buf, 0, n); total += n; }  // cap 256KB
-                body = bos.toString("UTF-8").toLowerCase(Locale.US);
+            try (InputStream in = c.getInputStream()) {
+                body = new String(KeetsLink.read(in, 262_144, deadline), StandardCharsets.UTF_8).toLowerCase(Locale.US);
             }
             String tid = tokenid.toLowerCase(Locale.US);
             String bare = tid.startsWith("0x") ? tid.substring(2) : tid;
@@ -69,24 +88,9 @@ public final class WebValidate {
         } catch (Throwable t) {
             return false;
         } finally {
+            if (dog != null) dog.cancel(false);
             if (c != null) c.disconnect();
         }
-    }
-
-    /** Reject loopback / private-range hosts so a validation URL can't point at the LAN. */
-    private static boolean isBlockedHost(String host) {
-        if (host == null || host.isEmpty()) return true;
-        String h = host.toLowerCase(Locale.US);
-        if (h.equals("localhost") || h.endsWith(".local")) return true;
-        if (h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.")
-                || h.startsWith("169.254.") || h.equals("0.0.0.0") || h.equals("::1")) return true;
-        if (h.startsWith("172.")) {
-            try {
-                int second = Integer.parseInt(h.split("\\.")[1]);
-                if (second >= 16 && second <= 31) return true;    // 172.16.0.0/12
-            } catch (Exception ignore) {}
-        }
-        return false;
     }
 
     private static String norm(String t) {

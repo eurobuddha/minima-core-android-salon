@@ -109,6 +109,7 @@ final class MaximaLink {
      */
     static void connect(Context ctx) {
         sApp = ctx.getApplicationContext();
+        MaximaLinkReceiver.drain(sApp);   // deliveries spooled before the app last stopped
         if (!isInstalled(ctx)) {
             return;
         }
@@ -292,7 +293,10 @@ final class MaximaLink {
     }
 
     /** Fetch + reassemble an {@code mx1:} ref, refusing a reply over {@code cap} bytes. Blocks on the IPC round trip. */
-    static byte[] getMedia(String zRef, long cap) throws Exception {
+    static byte[] getMedia(String zRef, long cap) throws Exception { return getMedia(zRef, cap, ImageLoader.NO_DEADLINE); }
+
+    /** As above, waiting for Maxima at most 90 s or until {@code deadline} (System.nanoTime). */
+    static byte[] getMedia(String zRef, long cap, long deadline) throws Exception {
         if (!isMediaRef(zRef)) throw new Exception("invalid or oversized mesh link");
         Context ctx = requireApp();
         String manifestJson = new String(android.util.Base64.decode(
@@ -311,7 +315,8 @@ final class MaximaLink {
             i.putExtra(X_OP, "get");
             i.putExtra(X_DATA, manifestJson);
             ctx.sendBroadcast(i);
-            if (!w.latch.await(90, java.util.concurrent.TimeUnit.SECONDS)) throw new Exception("maxima media get timeout");
+            if (!w.latch.await(Math.max(0, ImageLoader.leftMs(deadline, 90_000)), java.util.concurrent.TimeUnit.MILLISECONDS))
+                throw new Exception("maxima media get timeout");
         } finally {
             PENDING_MEDIA.remove(reqId);
         }

@@ -21,8 +21,15 @@ public final class ImageLoader {
     private static final int THUMB_PX = 420;
     private static final int FULL_PX = 1800;
     private static final int MAX_BYTES = 8 * 1024 * 1024;
-    private static final java.util.concurrent.ExecutorService EXEC =
-            java.util.concurrent.Executors.newFixedThreadPool(4);
+    /** Longest image ref accepted. Real refs are URLs, or data: art of about 9,000 chars. */
+    static final int MAX_REF_CHARS = 64_000;
+    /** 4 decoders, at most 64 loads waiting; on overflow the NEWEST is dropped, so the top of an
+     *  eager list (showcase, Discover) always loads and each later render fills further down from
+     *  cache hits. A page of thousands of images can't queue thousands of tasks that each hold an
+     *  Activity, an ImageView and a ref. */
+    private static final java.util.concurrent.ThreadPoolExecutor EXEC = new java.util.concurrent.ThreadPoolExecutor(
+            4, 4, 0, java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(64),
+            new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
 
     private ImageLoader() {}
 
@@ -35,6 +42,8 @@ public final class ImageLoader {
     }
 
     private static void loadOver(final android.app.Activity act, final String url, final ImageView iv, final int reqPx) {
+        // Refused before it is kept as a tag or queued: a hostile profile's huge ref must not be held.
+        if (url != null && url.length() > MAX_REF_CHARS) { iv.setTag(null); return; }
         iv.setTag(url);
         if (url == null || url.isEmpty()) return;
         // data-URI "urls" are 12KB strings — digest the cache key instead of
@@ -163,18 +172,32 @@ public final class ImageLoader {
      * connection for the caller to read, or null (blocked host, non-http scheme,
      * error, or too many redirects).
      */
-    static HttpURLConnection openChecked(String url, int maxHops) {
+    static HttpURLConnection openChecked(String url, int maxHops) { return openChecked(url, maxHops, NO_DEADLINE); }
+
+    static final long NO_DEADLINE = Long.MAX_VALUE;
+
+    /** Milliseconds left until {@code deadline} (System.nanoTime), or {@code cap} if sooner. */
+    static long leftMs(long deadline, long cap) {
+        return deadline == NO_DEADLINE ? cap : Math.min(cap, (deadline - System.nanoTime()) / 1_000_000L);
+    }
+
+    /** As above, finishing every hop's connect and response headers by {@code deadline}. Then
+     *  guard the body with {@link #disconnectAt}. */
+    static HttpURLConnection openChecked(String url, int maxHops, long deadline) {
         String cur = url;
         for (int i = 0; i <= maxHops; i++) {
             try {
+                long left = leftMs(deadline, 23_000);
+                if (left <= 1) return null;
                 URL u = new URL(cur);
                 String proto = u.getProtocol();
                 if (!"http".equalsIgnoreCase(proto) && !"https".equalsIgnoreCase(proto)) return null;
                 if (isBlockedHost(u.getHost())) return null;
                 HttpURLConnection c = (HttpURLConnection) u.openConnection();
                 c.setInstanceFollowRedirects(false);
-                c.setConnectTimeout(8000);
-                c.setReadTimeout(15000);
+                // connect + headers fit in the time left (defaults 8 s + 15 s)
+                c.setConnectTimeout((int) Math.max(1, Math.min(8000, left / 2)));
+                c.setReadTimeout((int) Math.max(1, Math.min(15000, left / 2)));
                 c.setRequestProperty("User-Agent", "TheSalon");
                 int code = c.getResponseCode();
                 if (code >= 300 && code < 400) {
@@ -190,6 +213,26 @@ public final class ImageLoader {
             }
         }
         return null;   // too many redirects
+    }
+
+    /** One daemon thread. Cancelled guards leave its queue at once (remove-on-cancel), so it holds
+     *  only reads still in flight, never a connection whose read already finished. */
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor WATCHDOG = watchdog();
+    private static java.util.concurrent.ScheduledThreadPoolExecutor watchdog() {
+        java.util.concurrent.ScheduledThreadPoolExecutor w = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+            Thread t = new Thread(r, "SalonDeadline"); t.setDaemon(true); return t;
+        });
+        w.setRemoveOnCancelPolicy(true);
+        return w;
+    }
+
+    /** Disconnects {@code c} at {@code deadline}, which fails any read still blocked on it, so a
+     *  host dripping bytes can't outlast the deadline. Also bounds each read by the time left.
+     *  Cancel the returned future when the read is done. */
+    static java.util.concurrent.ScheduledFuture<?> disconnectAt(HttpURLConnection c, long deadline) {
+        long left = Math.max(1, leftMs(deadline, Long.MAX_VALUE / 2));
+        c.setReadTimeout((int) Math.min(15000, left));
+        return WATCHDOG.schedule(c::disconnect, left, java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
     private static byte[] fetch(String url) throws Exception {

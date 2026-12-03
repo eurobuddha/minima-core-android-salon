@@ -62,6 +62,21 @@ public class MainActivity extends AppCompatActivity {
 
     private NodeApi node;
     private final ExecutorService io = Executors.newFixedThreadPool(3);
+    /** Discover's card enrichment fetches strangers' profiles; it has its own pool so a slow or
+     *  hostile host never delays publish, claim, restore, hydrate, opening a profile or the feed.
+     *  Each render queues just two workers ({@link DiscoverRun}) that pull its entries top-first;
+     *  a new render clears older renders' queued workers and running ones stop at their next
+     *  entry. The queue bound (oldest dropped) is a backstop: it only ever holds workers. */
+    private static final int DISCOVER_QUEUE = 24;
+    private final java.util.concurrent.ArrayBlockingQueue<Runnable> discoverQueue = new java.util.concurrent.ArrayBlockingQueue<>(DISCOVER_QUEUE);
+    private final ExecutorService discoverIo = new java.util.concurrent.ThreadPoolExecutor(2, 2, 0, java.util.concurrent.TimeUnit.MILLISECONDS,
+            discoverQueue, new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+    /** Profile urls a Discover card failed to load, url -> when; not retried for DISCOVER_RETRY_MS. */
+    private static final long DISCOVER_RETRY_MS = 60_000;
+    private final java.util.Map<String, Long> discoverFailed = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, Long>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) { return size() > 256; }
+            });
 
     // Persistent audio: the player and its docked mini-bar outlive screen changes.
     private MediaPlayer audio;
@@ -109,7 +124,10 @@ public class MainActivity extends AppCompatActivity {
     /** Single-driver invariant for the beacon keep-alive: while the Activity is resumed its own
      *  tick drives keepAlive and SalonKeepAliveWorker stays idle (openly's FOREGROUND pattern). */
     public static volatile boolean FOREGROUND = false;
-    private String expandedNft = null;      // tokenid of the showcase holding currently expanded
+    private String expandedNft = null;
+    /** Showcase holdings rendered (and so verified) so far; "Show more" adds a page. */
+    private static final int NFT_PAGE = 200;
+    private int nftShown = NFT_PAGE;      // tokenid of the showcase holding currently expanded
     // Per-tokenid caches so a re-render (expand/collapse, NEWBLOCK) does NOT re-hammer
     // the node: each holding's verify outcome + live edition icon is resolved once per
     // session. "Verify again" forces a fresh check. Cleared on profile switch.
@@ -1032,6 +1050,7 @@ public class MainActivity extends AppCompatActivity {
         pairHandler.removeCallbacks(pairTick);
         reannHandler.removeCallbacks(reannTick);
         io.shutdownNow();
+        discoverIo.shutdownNow();
         stopAudio();
         if(publicationCheck!=null) publicationCheck.stop();
         KeetsLink.release(node);
@@ -1096,6 +1115,8 @@ public class MainActivity extends AppCompatActivity {
         renderEpoch++;
         if (swipe != null) swipe.setEnabled(screen == Screen.FEED || screen == Screen.DISCOVER);   // pull-to-refresh where it makes sense
         buildNav(); body.removeAllViews();
+        // Any re-render retires Discover's workers and releases its card views.
+        discoverQueue.clear(); discoverRun = null; discoverCards.clear();
         switch (screen) {
             case FEED:         renderFeed(); break;
             case DISCOVER:     renderDiscover(); break;
@@ -1213,8 +1234,11 @@ public class MainActivity extends AppCompatActivity {
         Hosting.Profile def = HostingStore.getDefault(this);
         if (def == null) { publishPreparing=false;updatePublishButton();if (status != null) status.setText("Set hosting first."); return; }
         String handle = SalonStore.get(this, "handle");
-        if (status != null) status.setText("Publishing your page…");
         JSONObject profile = buildProfileJson();
+        // Never publish a page viewers would refuse; say what to remove instead of cutting it.
+        String tooBig = ProfileSize.problem(profile, ProfileSize.limitFor(def.type()));
+        if (tooBig != null) { publishPreparing=false;updatePublishButton(); if (status != null) status.setText(tooBig); else toast(tooBig); return; }
+        if (status != null) status.setText("Publishing your page…");
         final String publicationOwner=mediaOwner();
         final String publicationDraft=SalonStore.me(this).toString();
         deviceProfileBusy=true;
@@ -1368,6 +1392,8 @@ public class MainActivity extends AppCompatActivity {
                 if (!present) entries.add(0, new SalonRegistry.Entry(myTid, SalonStore.get(this, "profileUrl"), SalonStore.get(this, "handle")));
             }
             if (entries.isEmpty()) { body.addView(Design.note(this, "The square is empty — be the first. Publish your Salon from My Salon."), lp(0, 0, 0, 12)); return; }
+            final DiscoverRun run = new DiscoverRun();
+            discoverRun = run;
             for (SalonRegistry.Entry e : entries) {
                 LinearLayout c = card(); c.setClickable(true); Design.pressable(c);
                 c.setOnClickListener(v -> openProfile(e));
@@ -1384,21 +1410,58 @@ public class MainActivity extends AppCompatActivity {
                 if (SalonStore.isFollowing(this, e.tokenid)) r.addView(Design.pill(this, "following", Design.PILL_DONE));
                 c.addView(r);
                 body.addView(c, lp(0, 0, 0, 10));
-                // enrich the card from the hosted profile: real avatar, display name, bio
-                io.execute(() -> { JSONObject prof = httpGetJson(e.url); if (prof == null) return; runOnUiThread(() -> {
-                    String nm = prof.optString("name", ""), av = prof.optString("avatar", ""), bio = prof.optString("bio", ""), wv = prof.optString("webvalidate", "");
-                    if (!nm.isEmpty()) nameTv.setText(nm);
-                    avSlot.removeAllViews(); avSlot.addView(badgedAvatar(av, e.handle, e.tokenid, wv, 48));
-                    if (!bio.isEmpty()) { bioTv.setText(bio); bioTv.setVisibility(View.VISIBLE); }
-                }); });
+                discoverCards.put(e.tokenid, new DiscoverCard(avSlot, nameTv, bioTv));
+                // enrich from the hosted profile: from the cache at once, else by a worker, top-first
+                JSONObject cached = e.url == null ? null : mProfileCache.get(e.url, PROFILE_CACHE_TTL_MS);
+                if (cached != null) fillDiscoverCard(e, cached);
+                else if (!recentlyFailed(e.url)) run.pending.add(e);
             }
+            for (int w = 0; w < 2 && !run.pending.isEmpty(); w++) discoverIo.execute(() -> discoverWorker(run));
         }));
     }
+
+    /** One Discover render's work: the entries still to enrich, in display order. Holds no views;
+     *  workers find the current render's card by tokenid, so a stale run touches nothing. */
+    private static final class DiscoverRun {
+        final java.util.concurrent.ConcurrentLinkedQueue<SalonRegistry.Entry> pending = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    }
+    private static final class DiscoverCard {
+        final FrameLayout avSlot; final TextView nameTv, bioTv;
+        DiscoverCard(FrameLayout a, TextView n, TextView b) { avSlot = a; nameTv = n; bioTv = b; }
+    }
+    /** The run the Discover screen shows now, and its cards by tokenid (UI thread only). */
+    private volatile DiscoverRun discoverRun;
+    private final java.util.Map<String, DiscoverCard> discoverCards = new java.util.HashMap<>();
+
+    /** Pulls entries from {@code run} until it is empty or no longer current. */
+    private void discoverWorker(DiscoverRun run) {
+        SalonRegistry.Entry e;
+        while (discoverRun == run && (e = run.pending.poll()) != null) {
+            final SalonRegistry.Entry entry = e;
+            JSONObject prof = fetchDiscoverProfile(entry.url);
+            if (prof != null) runOnUiThread(() -> { if (discoverRun == run) fillDiscoverCard(entry, prof); });
+        }
+    }
+
+    /** Real avatar, display name and bio on the current render's card for {@code e} (UI thread). */
+    private void fillDiscoverCard(SalonRegistry.Entry e, JSONObject prof) {
+        DiscoverCard card = discoverCards.get(e.tokenid);
+        if (card == null) return;
+        String nm = prof.optString("name", ""), av = prof.optString("avatar", ""), bio = prof.optString("bio", ""), wv = prof.optString("webvalidate", "");
+        if (av.length() > DISCOVER_AVATAR_CHARS) av = "";   // a list avatar is a URL or small art, never more
+        // Display text only (never an id, address or URL): a hostile profile can't bloat the list.
+        if (!nm.isEmpty()) card.nameTv.setText(Util.clip(nm, 80));
+        card.avSlot.removeAllViews(); card.avSlot.addView(badgedAvatar(av, e.handle, e.tokenid, wv, 48));
+        if (!bio.isEmpty()) { card.bioTv.setText(Util.clip(bio, 300)); card.bioTv.setVisibility(View.VISIBLE); }
+    }
+
+    /** Longest avatar ref a Discover card loads (the general image cap is ImageLoader.MAX_REF_CHARS). */
+    private static final int DISCOVER_AVATAR_CHARS = 16_000;
 
     private boolean viewFailed = false;
     private void openProfile(SalonRegistry.Entry e) {
         // A holding expanded on one profile must not carry its open state to the next.
-        if (viewEntry == null || !viewEntry.tokenid.equals(e.tokenid)) expandedNft = null;
+        if (viewEntry == null || !viewEntry.tokenid.equals(e.tokenid)) { expandedNft = null; nftShown = NFT_PAGE; }
         viewEntry = e; viewProfile = null; viewFailed = false;
         go(Screen.VIEW);
         io.execute(() -> { JSONObject p = httpGetJson(e.url); runOnUiThread(() -> { viewProfile = p; viewFailed = (p == null); if (screen == Screen.VIEW) render(); }); });
@@ -1682,7 +1745,9 @@ public class MainActivity extends AppCompatActivity {
         // still shows its full artwork and editions at full size.
         final LinearLayout rows = new LinearLayout(this); rows.setOrientation(LinearLayout.VERTICAL);
         final String bindHex = NftProof.hexOf(profileTokenid);
-        for (int i = 0; i < nfts.length(); i++) {
+        // One page at a time: each rendered holding queues a coincheck on the node.
+        final int shown = Math.min(nfts.length(), nftShown);
+        for (int i = 0; i < shown; i++) {
             final JSONObject n = nfts.optJSONObject(i); if (n == null) continue;
             final String tid = n.optString("tokenid");
             final boolean open = tid != null && tid.equals(expandedNft);
@@ -1738,6 +1803,8 @@ public class MainActivity extends AppCompatActivity {
         // Browsing many holdings → bounded scroll window; expanded → full height.
         if (nfts.length() > 3 && expandedNft == null) c.addView(boundedBox(rows, 520), lp(0, 2, 0, 0));
         else c.addView(rows);
+        if (shown < nfts.length())
+            c.addView(btn("Show more (" + (nfts.length() - shown) + " more)", false, () -> { nftShown += NFT_PAGE; render(); }), lph(44, 0, 8, 0, 0));
         body.addView(c, lp(0, 0, 0, 12));
     }
 
@@ -2346,7 +2413,7 @@ public class MainActivity extends AppCompatActivity {
             toast("Decrypting video…");
             io.execute(() -> { try { java.io.File f = RelayResolver.resolveToTempFile(this, url);
                 runOnUiThread(() -> playVideoUri(Uri.fromFile(f))); }
-                catch (Exception e) { runOnUiThread(() -> toast("Couldn't load video: " + e.getMessage())); } });
+                catch (Exception | OutOfMemoryError e) { runOnUiThread(() -> toast("Couldn't load video: " + e.getMessage())); } });
             return;
         }
         playVideoUri(Uri.parse(url));
@@ -2532,7 +2599,7 @@ public class MainActivity extends AppCompatActivity {
             miniPlayer.setVisibility(View.VISIBLE);
             io.execute(() -> { try { java.io.File f = RelayResolver.resolveToTempFile(this, url);
                 runOnUiThread(() -> playTrackSource(f.getAbsolutePath(), title)); }
-                catch (Exception e) { runOnUiThread(() -> { toast("Couldn't load track: " + e.getMessage()); stopAudio(); }); } });
+                catch (Exception | OutOfMemoryError e) { runOnUiThread(() -> { toast("Couldn't load track: " + e.getMessage()); stopAudio(); }); } });
             return;
         }
         playTrackSource(url, title);
@@ -2639,8 +2706,10 @@ public class MainActivity extends AppCompatActivity {
         claiming = true; setClaimEnabled(false);
         final String h = handle, n = name.trim(), b = bio.trim();
         SalonStore.put(this, "handle", h); SalonStore.put(this, "name", n); SalonStore.put(this, "bio", b);
-        status.setText("Publishing your page…");
         final JSONObject profile = buildProfileJson();
+        String tooBig = ProfileSize.problem(profile, ProfileSize.limitFor(def.type()));
+        if (tooBig != null) { status.setText(tooBig); claimFailed(); return; }
+        status.setText("Publishing your page…");
         final String claimOwner = mediaOwner();
         final NodeApi claimNode = node;
         io.execute(() -> {
@@ -3127,7 +3196,7 @@ public class MainActivity extends AppCompatActivity {
     // Short-TTL memo of fetched profile JSON, keyed by url/ref. Feed + Discover re-pull
     // every followed/listed profile (each up to 1 MB) on EVERY render/swipe/reconnect;
     // this collapses that to at most one fetch per url per TTL. Pull-to-refresh clears it.
-    private final java.util.Map<String, Object[]> mProfileCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ProfileCache mProfileCache = new ProfileCache();
     private static final long PROFILE_CACHE_TTL_MS = 90_000L;
 
     // Memo of the last town-square scan (a depth-1500 chain read). Discover and
@@ -3148,33 +3217,78 @@ public class MainActivity extends AppCompatActivity {
     private JSONObject httpGetJson(String url, boolean force) {
         if (url == null) return null;
         if (!force) {
-            Object[] e = mProfileCache.get(url);
-            if (e != null && System.currentTimeMillis() - (Long) e[1] < PROFILE_CACHE_TTL_MS) return (JSONObject) e[0];
+            JSONObject cached = mProfileCache.get(url, PROFILE_CACHE_TTL_MS);
+            if (cached != null) return cached;
         }
-        JSONObject j = httpGetJsonRaw(url);
-        if (j != null) mProfileCache.put(url, new Object[]{ j, System.currentTimeMillis() });
-        return j;
+        try {
+            String text = httpGetJsonText(url, ProfileSize.MAX_BYTES);
+            JSONObject j = parseProfile(text);
+            if (j != null) mProfileCache.put(url, j, text);
+            return j;
+        } finally { ProfileSize.downloadDone(); }
     }
 
     private JSONObject httpGetJsonRaw(String url) {
+        try { return parseProfile(httpGetJsonText(url, ProfileSize.MAX_BYTES)); } finally { ProfileSize.downloadDone(); }
+    }
+
+    private boolean recentlyFailed(String url) {
+        Long failedAt = url == null ? null : discoverFailed.get(url);
+        return url == null || (failedAt != null && System.currentTimeMillis() - failedAt < DISCOVER_RETRY_MS);
+    }
+
+    /** A profile for a Discover card, fetched with at most {@link ProfileSize#LARGE_BYTES}, so a
+     *  card never takes the large-download permit; only reads the user asked for (open, hydrate,
+     *  the feed) do. A url that fails is not retried for {@link #DISCOVER_RETRY_MS}; the card
+     *  keeps its fallback. The cache and failure checks run on the UI thread first. */
+    private JSONObject fetchDiscoverProfile(String url) {
+        if (url == null) return null;
+        JSONObject cached = mProfileCache.get(url, PROFILE_CACHE_TTL_MS);   // another worker may just have fetched it
+        if (cached != null) return cached;
+        String text = httpGetJsonText(url, ProfileSize.LARGE_BYTES);
+        JSONObject j = parseProfile(text);
+        if (j == null) { discoverFailed.put(url, System.currentTimeMillis()); return null; }
+        discoverFailed.remove(url);
+        mProfileCache.put(url, j, text);
+        return j;
+    }
+
+    /** One profile parse at a time: the worst 4 MiB profile the caps allow retains ~32 MB on ART
+     *  once parsed, so the io pool's three workers must not parse at once. A parse takes ms. */
+    private static final java.util.concurrent.Semaphore PROFILE_PARSE = new java.util.concurrent.Semaphore(1);
+
+    private static JSONObject parseProfile(String text) {
+        if (text == null) return null;
+        try {
+            PROFILE_PARSE.acquire();
+            try { return UntrustedJson.object(text); } finally { PROFILE_PARSE.release(); }
+        } catch (Exception | StackOverflowError | OutOfMemoryError e) { return null; }
+    }
+
+    /** The profile text behind {@code url}, at most {@code maxBytes} (never over {@link ProfileSize#MAX_BYTES}) on every transport, or null. */
+    private String httpGetJsonText(String url, int maxBytes) {
         // A profile pointer can be relay1: (encrypted relay) OR mx1: (Maxima mesh)
         // OR a plain http(s) URL. isMediaRef covers BOTH ref schemes; without the
         // mx1: case a mesh-hosted profile fell through to the http branch, failed
         // the startsWith("http") test, returned null and showed "host offline".
+        final long deadline = ProfileSize.deadline();   // hard: connect to last byte
         if (RelayResolver.isMediaRef(url)) {
-            try { return RelayResolver.resolveJson(url); } catch (Exception e) { return null; }
+            try { return RelayResolver.resolveJsonText(url, deadline, maxBytes); } catch (Exception | OutOfMemoryError e) { return null; }
         }
         HttpURLConnection c = null;
+        java.util.concurrent.ScheduledFuture<?> dog = null;
         try {
             if (url == null || !url.startsWith("http")) return null;
             // SSRF-safe: validates the host AND re-checks every redirect hop, so an
             // attacker-published profile URL can't 302 us to the local Minima node.
-            c = ImageLoader.openChecked(url, 3);
+            c = ImageLoader.openChecked(url, 3, deadline);
             if (c == null || c.getResponseCode() != 200) return null;
-            // Refuse (never truncate) a profile over the Keets profile limit, like every other transport.
-            byte[] json; try (InputStream in = c.getInputStream()) { json = KeetsLink.read(in, KeetsRef.JSON_LIMIT, System.nanoTime() + 60_000_000_000L); }
-            return UntrustedJson.object(new String(json, java.nio.charset.StandardCharsets.UTF_8));
-        } catch (Exception | StackOverflowError e) { return null; } finally { if (c != null) c.disconnect(); }
+            dog = ImageLoader.disconnectAt(c, deadline);   // a byte-drip host can't outlast the deadline
+            // Refused, never cut, past MAX_BYTES; past 1 MiB it waits (briefly) for the large permit.
+            byte[] json; try (InputStream in = c.getInputStream()) { json = ProfileSize.read(in, deadline, maxBytes); }
+            return new String(json, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception | OutOfMemoryError e) { return null; }
+        finally { if (dog != null) dog.cancel(false); if (c != null) c.disconnect(); }
     }
 
     private byte[] readCapped(Uri uri, int maxMB) throws Exception {

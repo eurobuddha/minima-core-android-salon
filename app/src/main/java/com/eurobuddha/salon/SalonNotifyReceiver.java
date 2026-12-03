@@ -38,11 +38,30 @@ public class SalonNotifyReceiver extends BroadcastReceiver {
         if (message == null) return;
         // In-app libsodium decrypt + SQLite are too heavy for the broadcast thread's ANR
         // budget (esp. first-run native-lib load) — hand off and finish asynchronously.
-        final PendingResult pr = goAsync();
         final Context app = ctx.getApplicationContext();
-        // Throwable: an Error escaping a raw Thread kills the whole process.
-        new Thread(() -> { try { process(app, message); } catch (Throwable ignored) {} finally { pr.finish(); } }).start();
+        inBackground(goAsync(), () -> process(app, message));
     }
+
+    /** Inbound coin notices and Maxima DM deliveries: 2 threads, at most 64 waiting. On overflow
+     *  the oldest waiting one is dropped and its broadcast finished, so a flood of dust coins or
+     *  deliveries can't start a thread each (on-chain DMs are found again by the next scan). */
+    private static final java.util.concurrent.ThreadPoolExecutor INBOUND = new java.util.concurrent.ThreadPoolExecutor(
+            2, 2, 0, java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(64), (task, pool) -> {
+                if (pool.isShutdown()) { if (task instanceof Inbound) ((Inbound) task).pr.finish(); return; }
+                Runnable oldest = pool.getQueue().poll();
+                if (oldest instanceof Inbound) ((Inbound) oldest).pr.finish();
+                pool.execute(task);
+            });
+
+    private static final class Inbound implements Runnable {
+        final PendingResult pr; final Runnable work;
+        Inbound(PendingResult pr, Runnable work) { this.pr = pr; this.work = work; }
+        // Throwable: an Error escaping a pool thread kills the whole process.
+        @Override public void run() { try { work.run(); } catch (Throwable ignored) {} finally { pr.finish(); } }
+    }
+
+    /** Runs {@code work} off the broadcast thread and always finishes {@code pr}. */
+    static void inBackground(PendingResult pr, Runnable work) { INBOUND.execute(new Inbound(pr, work)); }
 
     private void process(Context ctx, String message) {
         try {

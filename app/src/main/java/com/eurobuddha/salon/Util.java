@@ -19,6 +19,14 @@ public final class Util {
         return s.substring(0, 8) + ".." + s.substring(s.length() - 6);
     }
 
+    /** Display text limited to {@code max} chars plus an ellipsis, never splitting a surrogate pair.
+     *  For names and bios only; identifiers, addresses and URLs are never shortened. */
+    static String clip(String s, int max) {
+        if (s == null || s.length() <= max) return s;
+        int end = Character.isHighSurrogate(s.charAt(max - 1)) ? max - 1 : max;
+        return s.substring(0, end) + "…";
+    }
+
     public static String tokenName(Object token) {
         if (token instanceof String) return (String) token;
         if (token instanceof JSONObject) {
