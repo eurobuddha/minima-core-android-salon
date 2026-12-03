@@ -53,7 +53,7 @@ final class LocalEcCryptoProvider {
             byte[] payloadBytes = new byte[cipher.length - Box.SEALBYTES];
             if (!ls.cryptoBoxSealOpen(payloadBytes, cipher, cipher.length, me.boxPk, me.boxSk)) return null;
 
-            JSONObject payload = new JSONObject(new String(payloadBytes, StandardCharsets.UTF_8));
+            JSONObject payload = UntrustedJson.object(new String(payloadBytes, StandardCharsets.UTF_8));
             String from = payload.optString("f", "");
             byte[] body = Hex.from(payload.optString("b", ""));
             byte[] sig  = Hex.from(payload.optString("s", ""));
@@ -63,7 +63,7 @@ final class LocalEcCryptoProvider {
             byte[] signPk = CommsIdentity.signPkOf(from);
             boolean valid = ls.cryptoSignVerifyDetached(sig, signed, signed.length, signPk);
             return new Opened(valid, from, body);
-        } catch (Exception e) {
+        } catch (Exception | StackOverflowError e) {
             return null;
         }
     }

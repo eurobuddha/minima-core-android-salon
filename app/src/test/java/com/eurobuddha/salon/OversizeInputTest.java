@@ -117,8 +117,7 @@ public class OversizeInputTest {
 
     @Test public void relayProfileOverTheCapIsNeverDownloaded() throws Exception {
         final int[] fetched = {0};
-        try (MockedStatic<RelayBlob> blob = mockStatic(RelayBlob.class)) {
-            blob.when(() -> RelayBlob.getChunk(anyString(), anyString())).thenAnswer(c -> { fetched[0]++; return new byte[1 << 20]; });
+        try (MockedStatic<RelayBlob> blob = UntrustedInputTest.chunks(() -> new byte[1 << 20], fetched)) {   // every getChunk overload
             assertTrue(refused(relayRef(2_000_000, 5)));
             assertEquals("declared oversize: nothing fetched", 0, fetched[0]);
             assertTrue(refused(relayRef(10, 5)));

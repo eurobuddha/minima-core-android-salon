@@ -1251,7 +1251,7 @@ public class MainActivity extends AppCompatActivity {
         try {
             byte[] raw = android.util.Base64.decode(ref.substring(MaximaLink.MEDIA_PREFIX.length()),
                     android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
-            JSONObject m = new JSONObject(new String(raw, "UTF-8"));
+            JSONObject m = UntrustedJson.object(new String(raw, "UTF-8"));
             return Math.max(0, Long.parseLong(m.optString("size", "0")));
         } catch (Exception e) { return 0; }
     }
@@ -3173,8 +3173,8 @@ public class MainActivity extends AppCompatActivity {
             if (c == null || c.getResponseCode() != 200) return null;
             // Refuse (never truncate) a profile over the Keets profile limit, like every other transport.
             byte[] json; try (InputStream in = c.getInputStream()) { json = KeetsLink.read(in, KeetsRef.JSON_LIMIT, System.nanoTime() + 60_000_000_000L); }
-            return new JSONObject(new String(json, java.nio.charset.StandardCharsets.UTF_8));
-        } catch (Exception e) { return null; } finally { if (c != null) c.disconnect(); }
+            return UntrustedJson.object(new String(json, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception | StackOverflowError e) { return null; } finally { if (c != null) c.disconnect(); }
     }
 
     private byte[] readCapped(Uri uri, int maxMB) throws Exception {

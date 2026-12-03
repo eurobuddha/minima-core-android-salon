@@ -40,7 +40,8 @@ public class SalonNotifyReceiver extends BroadcastReceiver {
         // budget (esp. first-run native-lib load) — hand off and finish asynchronously.
         final PendingResult pr = goAsync();
         final Context app = ctx.getApplicationContext();
-        new Thread(() -> { try { process(app, message); } catch (Exception ignored) {} finally { pr.finish(); } }).start();
+        // Throwable: an Error escaping a raw Thread kills the whole process.
+        new Thread(() -> { try { process(app, message); } catch (Throwable ignored) {} finally { pr.finish(); } }).start();
     }
 
     private void process(Context ctx, String message) {
@@ -105,7 +106,7 @@ public class SalonNotifyReceiver extends BroadcastReceiver {
                     ? sealedHex.substring(2) : sealedHex;
             Opened o = SalonComms.crypto(ctx).open(hex);
             if (o == null || !o.valid) return false;   // not for us, or signature fails (anti-impersonation)
-            JSONObject m = new JSONObject(new String(o.plaintext, StandardCharsets.UTF_8));
+            JSONObject m = UntrustedJson.object(new String(o.plaintext, StandardCharsets.UTF_8));
             String from = m.optString("from", "someone"), body = m.optString("body", ""), media = m.optString("media", "");
             String preview = !body.isEmpty() ? body : (!media.isEmpty() ? "📎 media" : "");
             // Dedup on the sender's STABLE app-level id when present, so ONE logical
@@ -136,7 +137,7 @@ public class SalonNotifyReceiver extends BroadcastReceiver {
                 MainActivity.onInboxChanged();
             }
             return isNew;
-        } catch (Exception ignored) {
+        } catch (Exception | StackOverflowError ignored) {
             return false;
         }
     }

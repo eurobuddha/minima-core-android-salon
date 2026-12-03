@@ -51,7 +51,7 @@ final class IdentityBalance {
         if (value instanceof JSONObject) return (JSONObject) value;
         String text = value.toString().trim();
         if (text.startsWith("{")) {
-            try { return new JSONObject(text); }
+            try { return UntrustedJson.object(text); }
             catch (org.json.JSONException ignored) { }
         }
         return null;

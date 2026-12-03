@@ -35,14 +35,19 @@ final class RelayResolver {
 
     private static JSONObject manifest(String ref) throws Exception {
         byte[] json = Base64.decode(ref.substring(PREFIX.length()), Base64.NO_WRAP | Base64.URL_SAFE);
-        return new JSONObject(new String(json, StandardCharsets.UTF_8));
+        return UntrustedJson.object(new String(json, StandardCharsets.UTF_8));
     }
+
+    /** Total time one relay resolve may take: a slow-drip relay cannot hold a worker for
+     *  long. Media over {@link KeetsRef#IMAGE_LIMIT} (video) gets five times as long.
+     *  Not final so tests can shorten it. */
+    static long relayBudgetMs = 60_000;
 
     /** Fetch + decrypt a ref to bytes + mime. Handles both schemes. */
     static Media resolveBytes(String ref) throws Exception { return resolveBytes(ref, MAX_MEDIA_BYTES); }
 
     /** As above, refusing anything over {@code cap} bytes before or while downloading it. */
-    private static Media resolveBytes(String ref, long cap) throws Exception {
+    static Media resolveBytes(String ref, long cap) throws Exception {
         if (KeetsRef.isRef(ref)) {
             KeetsRef k = KeetsRef.parse(ref);
             if (k.size > cap) throw new Exception("media too large");
@@ -50,11 +55,12 @@ final class RelayResolver {
         }
         // Maxima mesh: the transport does the fetch/verify/decrypt; we just read
         // the mime out of the (base64url) manifest for display.
-        if (MaximaLink.isMediaRef(ref)) {
+        if (ref.startsWith(MaximaLink.MEDIA_PREFIX)) {
+            if (!MaximaLink.isMediaRef(ref)) throw new Exception("mesh link too long");
             String json = new String(Base64.decode(
                     ref.substring(MaximaLink.MEDIA_PREFIX.length()),
                     Base64.NO_WRAP | Base64.URL_SAFE), StandardCharsets.UTF_8);
-            String mime = new JSONObject(json).optString("mime", "application/octet-stream");
+            String mime = UntrustedJson.object(json).optString("mime", "application/octet-stream");
             return new Media(MaximaLink.getMedia(ref, cap), mime);
         }
         JSONObject m = manifest(ref);
@@ -66,8 +72,10 @@ final class RelayResolver {
         if (chunkids.length() > MAX_MEDIA_CHUNKS || m.optLong("size", 0) > cap)
             throw new Exception("relay media too large");
         ByteArrayOutputStream cipher = new ByteArrayOutputStream();
+        final long deadline = System.nanoTime() + 1_000_000L * (cap > KeetsRef.IMAGE_LIMIT ? 5 * relayBudgetMs : relayBudgetMs);
         for (int i = 0; i < chunkids.length(); i++) {
-            byte[] c = RelayBlob.getChunk(base, chunkids.optString(i));
+            if (System.nanoTime() > deadline) throw new Exception("relay media timed out");
+            byte[] c = RelayBlob.getChunk(base, chunkids.optString(i), deadline);
             cipher.write(c, 0, c.length);
             if (cipher.size() > cap + 4096) throw new Exception("relay media exceeded cap");
         }
@@ -83,7 +91,7 @@ final class RelayResolver {
     static JSONObject resolveJson(String ref) throws Exception {
         byte[] json = resolveBytes(ref, KeetsRef.JSON_LIMIT).bytes;
         if (json.length > KeetsRef.JSON_LIMIT) throw new Exception("profile too large");
-        return new JSONObject(new String(json, StandardCharsets.UTF_8));
+        return UntrustedJson.object(new String(json, StandardCharsets.UTF_8));
     }
 
     /** Decrypt to a cache file (VideoView / MediaPlayer need a path/Uri, not bytes). */

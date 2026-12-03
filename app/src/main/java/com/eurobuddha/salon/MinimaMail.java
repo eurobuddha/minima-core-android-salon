@@ -74,14 +74,14 @@ final class MinimaMail {
                     Opened o = crypto.open(hex);
                     if (o == null) continue;   // not for me / not a DM
                     try {
-                        JSONObject m = new JSONObject(new String(o.plaintext, StandardCharsets.UTF_8));
+                        JSONObject m = UntrustedJson.object(new String(o.plaintext, StandardCharsets.UTF_8));
                         Msg msg = new Msg(cid, o.fromPublicId, m.optString("from", "someone"), m.optString("addr", ""),
                                 m.optString("body", ""), m.optString("media", ""), m.optString("mime", ""), m.optLong("ts", 0), o.valid);
                         msg.stableId = m.optString("id", "");
                         msg.replyBody = m.optString("replybody", ""); msg.replyFrom = m.optString("replyfrom", "");
                         msg.peerMx = m.optString("mxaddr", "");
                         out.add(msg);
-                    } catch (Exception ignored) {}
+                    } catch (Exception | StackOverflowError ignored) {}
                 }
                 cb.onMessages(out);
             }

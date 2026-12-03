@@ -131,7 +131,7 @@ public final class ImageLoader {
     private static byte[] fetchCached(android.content.Context ctx, String url) {
         java.io.File f = ctx == null ? null : diskFile(ctx, url);
         byte[] bytes = null;
-        try { bytes = fetch(url); } catch (Exception ignored) {}
+        try { bytes = fetch(url); } catch (Exception | OutOfMemoryError ignored) {}
         if (bytes != null && bytes.length > 0) {
             if (f != null) {
                 try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) {
@@ -216,7 +216,8 @@ public final class ImageLoader {
         try {
             for (java.net.InetAddress a : java.net.InetAddress.getAllByName(host)) {
                 if (a.isLoopbackAddress() || a.isAnyLocalAddress()
-                        || a.isLinkLocalAddress() || a.isSiteLocalAddress()) {
+                        || a.isLinkLocalAddress() || a.isSiteLocalAddress()
+                        || (a instanceof java.net.Inet6Address && (a.getAddress()[0] & 0xFE) == 0xFC)) {   // IPv6 unique-local fc00::/7
                     return true;
                 }
             }
@@ -228,7 +229,7 @@ public final class ImageLoader {
 
     /** Encrypted-relay image: fetch ciphertext chunks + decrypt (off the main thread). */
     private static byte[] relayBytes(String ref) {
-        try { return RelayResolver.resolveBytes(ref).bytes; } catch (Exception e) { return null; }
+        try { return RelayResolver.resolveBytes(ref, KeetsRef.IMAGE_LIMIT).bytes; } catch (Exception | OutOfMemoryError e) { return null; }
     }
 
     private static byte[] dataUriBytes(String dataUri) {

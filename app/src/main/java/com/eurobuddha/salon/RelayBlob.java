@@ -40,7 +40,22 @@ final class RelayBlob {
 
     /** GET a ciphertext chunk by id (also refreshes its 7-day TTL server-side). */
     static byte[] getChunk(String relayBase, String chunkid) throws Exception {
-        return doRaw(trimSlash(relayBase) + "/blob/" + chunkid, "GET", null);
+        return getChunk(relayBase, chunkid, System.nanoTime() + 60_000_000_000L);
+    }
+
+    /** The relay base comes from a stranger's ref, so the GET goes through ImageLoader's
+     *  host check (no loopback, private or link-local hosts, every redirect re-checked) and
+     *  stops reading at {@code deadline} (System.nanoTime) or {@link #MAX_RESPONSE} bytes. */
+    static byte[] getChunk(String relayBase, String chunkid, long deadline) throws Exception {
+        HttpURLConnection conn = ImageLoader.openChecked(trimSlash(relayBase) + "/blob/" + chunkid, 3);
+        if (conn == null) throw new Exception("relay host refused or unreachable");
+        try {
+            int code = conn.getResponseCode();
+            if (code != 200) throw new Exception("HTTP " + code);
+            try (InputStream in = conn.getInputStream()) { return KeetsLink.read(in, MAX_RESPONSE, deadline); }
+        } finally {
+            conn.disconnect();
+        }
     }
 
     /** A best-effort GET purely to refresh a chunk's TTL. */

@@ -227,8 +227,12 @@ final class MaximaLink {
      * (SFTP/IPFS/GitHub/…) carry the large files. Keep in lockstep with core. */
     static final long MESH_MAX_BYTES = 16L * 1024 * 1024;
 
+    /** Longest mx1: ref accepted, checked before decoding. A 16 MiB mesh file is ~86 chunk
+     *  ids plus sources, about 9 KB of base64, so real refs fit with room to spare. */
+    static final int MAX_REF_CHARS = 16_384;
+
     static boolean isMediaRef(String s) {
-        return s != null && s.startsWith(MEDIA_PREFIX);
+        return s != null && s.startsWith(MEDIA_PREFIX) && s.length() <= MAX_REF_CHARS;
     }
 
     /** Human "12.3 MB" for the size-limit message. */
@@ -289,6 +293,7 @@ final class MaximaLink {
 
     /** Fetch + reassemble an {@code mx1:} ref, refusing a reply over {@code cap} bytes. Blocks on the IPC round trip. */
     static byte[] getMedia(String zRef, long cap) throws Exception {
+        if (!isMediaRef(zRef)) throw new Exception("invalid or oversized mesh link");
         Context ctx = requireApp();
         String manifestJson = new String(android.util.Base64.decode(
                 zRef.substring(MEDIA_PREFIX.length()),
@@ -297,20 +302,19 @@ final class MaximaLink {
         String reqId = "mget-" + System.currentTimeMillis() + "-" + SEQ.incrementAndGet();
         MediaWaiter w = new MediaWaiter();
         PENDING_MEDIA.put(reqId, w);
-        Intent i = new Intent(ACTION_MEDIA);
-        i.setPackage(MAXIMA_PKG);
-        i.putExtra(X_PACKAGE, ctx.getPackageName());
-        i.putExtra(X_CLASS, RECEIVER);
-        i.putExtra(X_REQID, reqId);
-        i.putExtra(X_OP, "get");
-        i.putExtra(X_DATA, manifestJson);
-        ctx.sendBroadcast(i);
-
-        if (!w.latch.await(90, java.util.concurrent.TimeUnit.SECONDS)) {
+        try {   // removed on every path, including a broadcast that throws
+            Intent i = new Intent(ACTION_MEDIA);
+            i.setPackage(MAXIMA_PKG);
+            i.putExtra(X_PACKAGE, ctx.getPackageName());
+            i.putExtra(X_CLASS, RECEIVER);
+            i.putExtra(X_REQID, reqId);
+            i.putExtra(X_OP, "get");
+            i.putExtra(X_DATA, manifestJson);
+            ctx.sendBroadcast(i);
+            if (!w.latch.await(90, java.util.concurrent.TimeUnit.SECONDS)) throw new Exception("maxima media get timeout");
+        } finally {
             PENDING_MEDIA.remove(reqId);
-            throw new Exception("maxima media get timeout");
         }
-        PENDING_MEDIA.remove(reqId);
         if (w.error != null || w.uri == null) {
             throw new Exception("maxima media get: " + w.error);
         }
