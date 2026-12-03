@@ -28,12 +28,27 @@ final class Args {
     static boolean isDecimal(String s) { return s != null && DEC.matcher(s).matches(); }
 
     /** True if the free text is safe to embed inside a JSON metadata value passed to a
-     *  command (rejects command/JSON-structure breakers; quotes are JSON-escaped upstream). */
+     *  command. The node splits every command at ';' (even inside quotes and JSON) and its
+     *  parameter splitter counts {@code { } [ ]} as nesting even inside JSON strings, so an
+     *  unbalanced bracket can push following text out as a duplicate parameter (the last one
+     *  wins). Quotes are JSON-escaped upstream and kept inside the JSON by the splitter. */
     static boolean isSafeMeta(String s) {
         if (s == null) return true;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c == '{' || c == '}' || c == '\n' || c == '\r' || c == '\t' || c < 0x20) return false;
+            if (c == '{' || c == '}' || c == '[' || c == ']' || c == ';' || c < 0x20 || c == 0x7f) return false;
+        }
+        return true;
+    }
+
+    /** Transport backstop: a command the node would split into several ({@code ;}) or
+     *  whose parameters a control character would break is never sent. Callers validate
+     *  each value first; this only catches a value someone forgot to validate. */
+    static boolean isSafeCommand(String s) {
+        if (s == null || s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == ';' || c < 0x20 || c == 0x7f) return false;
         }
         return true;
     }

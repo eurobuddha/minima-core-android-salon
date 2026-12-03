@@ -61,6 +61,7 @@ final class MinimaMail {
 
     /** Scan coins at {@code myAddress} and open each state[99] in-app; returns the DMs for me. */
     static void scan(final NodeApi node, final LocalEcCryptoProvider crypto, final String myAddress, final Scanned cb) {
+        if (!Args.isAddr(myAddress)) { cb.onMessages(new ArrayList<>()); return; }   // tipaddr can come back from a hosted page
         node.cmd("coins address:" + myAddress + " order:desc depth:200", new NodeApi.Cb() {   // bounded: address is public, guard against dust-flood overflow
             @Override public void onResult(JSONObject j) {
                 List<Msg> out = new ArrayList<>();

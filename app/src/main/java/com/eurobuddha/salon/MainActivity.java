@@ -269,12 +269,12 @@ public class MainActivity extends AppCompatActivity {
      *  new device never scanned because tipaddr was still empty). */
     private void ensureInboxAndScan() {
         String addr = SalonStore.get(this, "tipaddr");
-        if (!addr.isEmpty()) { scanTips(); scanMail(); return; }
+        if (Args.isAddr(addr)) { scanTips(); scanMail(); return; }
         node.cmd("getaddress", new NodeApi.Cb() {
             @Override public void onResult(JSONObject r) {
                 JSONObject resp = r.optJSONObject("response");
                 String a = resp == null ? "" : resp.optString("address", "");
-                if (!a.isEmpty()) runOnUiThread(() -> { SalonStore.put(MainActivity.this, "tipaddr", a); scanTips(); scanMail(); });
+                if (Args.isAddr(a)) runOnUiThread(() -> { SalonStore.put(MainActivity.this, "tipaddr", a); scanTips(); scanMail(); });
             }
             @Override public void onError(String m) {}
         });
@@ -335,7 +335,7 @@ public class MainActivity extends AppCompatActivity {
      *  on first run so old coins don't spam; thereafter new coinids → "X tipped you". */
     private void scanTips() {
         final String addr = SalonStore.get(this, "tipaddr");
-        if (addr.isEmpty()) return;
+        if (!Args.isAddr(addr)) return;   // restored from the hosted page, so validate before any command
         node.cmd("coinnotify action:add address:" + addr, new NodeApi.Cb() { public void onResult(JSONObject j) {} public void onError(String m) {} });
         node.cmd("coins address:" + addr + " order:desc depth:200", new NodeApi.Cb() {   // bounded: the tip address is public and could be dust-flooded
             @Override public void onResult(JSONObject j) {
@@ -1833,7 +1833,7 @@ public class MainActivity extends AppCompatActivity {
      *  ({@code base + index + ext}) collections like "gallery bibeau". base/ext from
      *  the token metadata (balance); index from each coin's state port 0. */
     private void enumerateEditions(final String tokenid, final EditionsCb cb) {
-        if (!nodeUp || tokenid == null || tokenid.isEmpty()) { cb.ready(java.util.Collections.emptyList()); return; }
+        if (!nodeUp || !Args.isTokenId(tokenid)) { cb.ready(java.util.Collections.emptyList()); return; }
         node.cmd("balance tokenid:" + tokenid, new NodeApi.Cb() {
             @Override public void onResult(JSONObject bal) {
                 String base = "", ext = ".png";
@@ -2672,7 +2672,8 @@ public class MainActivity extends AppCompatActivity {
     private void mintIdentity(String handle, String name, String bio, String profileUrl, TextView status) {
         // Defense-in-depth: keep command/JSON-structure breakers out of the free-text metadata
         // that gets interpolated into the tokencreate command (quotes are JSON-escaped upstream).
-        if (!Args.isSafeMeta(name) || !Args.isSafeMeta(bio)) { status.setText("Please remove { } or line breaks from your name/bio."); claimFailed(); return; }
+        if (!Args.isSafeMeta(name) || !Args.isSafeMeta(bio)) { status.setText("Please remove { } [ ] ; or line breaks from your name/bio."); claimFailed(); return; }
+        if (!Args.isSafeMeta(profileUrl) || !Args.isTokenId(pubkey)) { status.setText("Mint failed: your page address or node key is malformed."); claimFailed(); return; }
         JSONObject meta = new JSONObject();
         putJson(meta, "salon", "1"); putJson(meta, "handle", handle); putJson(meta, "name", name); putJson(meta, "url", profileUrl); putJson(meta, "bio", bio);
         node.cmd("tokencreate name:" + meta + " amount:1 decimals:0 signtoken:" + pubkey, new NodeApi.Cb() {
@@ -2905,6 +2906,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void burnOne(final String tid) {
+        if (!Args.isTokenId(tid)) { toast("Burn skipped: malformed token id " + tid); return; }
         node.cmd("send amount:1 tokenid:" + tid + " address:" + GRAVEYARD, new NodeApi.Cb() {
             @Override public void onResult(JSONObject j) { runOnUiThread(() -> toast(j.optBoolean("status", false) ? "Burn sent, mining: " + Util.shorten(tid) : "Burn failed: " + j.optString("error", ""))); }
             @Override public void onError(String m) { runOnUiThread(() -> toast("Burn error: " + m)); }

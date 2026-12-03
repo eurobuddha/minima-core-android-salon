@@ -38,6 +38,8 @@ public class NodeApi {
     public static final String ERR_NOT_ENABLED = "NOT_ENABLED";
     /** Returned when the node capped the reply at 256,000 bytes — shrink the query and retry. */
     public static final String ERR_TOO_LONG = "TOO_LONG";
+    /** Returned, without contacting the node, for a command it would split at ';' or misparse. */
+    public static final String ERR_UNSAFE_COMMAND = "Refused an unsafe node command";
 
     private static final long READ_TIMEOUT_MS = 30000;
     private static final long WRITE_TIMEOUT_MS = 180000;   // build + proof-of-work + post is slow on mobile
@@ -145,6 +147,11 @@ public class NodeApi {
     }
 
     public void cmd(String command, long timeoutMs, Cb cb) {
+        if (!Args.isSafeCommand(command)) {
+            android.util.Log.w("NFTWallet", "refused unsafe node command: " + command);
+            if (cb != null) mMain.post(() -> cb.onError(ERR_UNSAFE_COMMAND));
+            return;
+        }
         mMain.post(() -> request(timeoutFor(command) == WRITE_TIMEOUT_MS, timeoutMs,
                 listener -> mApi.Command(command, listener), cb));
     }
