@@ -287,8 +287,8 @@ final class MaximaLink {
         }
     }
 
-    /** Fetch + reassemble an {@code mx1:} ref to bytes. Blocks on the IPC round trip. */
-    static byte[] getMedia(String zRef) throws Exception {
+    /** Fetch + reassemble an {@code mx1:} ref, refusing a reply over {@code cap} bytes. Blocks on the IPC round trip. */
+    static byte[] getMedia(String zRef, long cap) throws Exception {
         Context ctx = requireApp();
         String manifestJson = new String(android.util.Base64.decode(
                 zRef.substring(MEDIA_PREFIX.length()),
@@ -319,6 +319,7 @@ final class MaximaLink {
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) {
+                if (bos.size() + n > cap) throw new Exception("maxima media too large");
                 bos.write(buf, 0, n);
             }
             return bos.toByteArray();

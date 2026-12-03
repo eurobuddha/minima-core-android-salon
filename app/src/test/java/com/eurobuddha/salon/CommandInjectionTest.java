@@ -99,7 +99,7 @@ public class CommandInjectionTest {
             assertFalse(held[0]);
             final String[] failed = {null};
             NftProof.generate(node, bad, NftProof.hexOf(SALON), new NftProof.Gen() {
-                public void ok(JSONObject item) { fail("generated from " + bad); }
+                public void ok(JSONObject item) { Assert.fail("generated from " + bad); }
                 public void fail(String m) { failed[0] = m; }
             });
             assertNotNull(failed[0]);

@@ -3171,9 +3171,9 @@ public class MainActivity extends AppCompatActivity {
             // attacker-published profile URL can't 302 us to the local Minima node.
             c = ImageLoader.openChecked(url, 3);
             if (c == null || c.getResponseCode() != 200) return null;
-            InputStream in = c.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192]; int n, tot = 0; while ((n = in.read(buf)) > 0 && tot < 1_000_000) { bos.write(buf, 0, n); tot += n; } in.close();
-            return new JSONObject(bos.toString("UTF-8"));
+            // Refuse (never truncate) a profile over the Keets profile limit, like every other transport.
+            byte[] json; try (InputStream in = c.getInputStream()) { json = KeetsLink.read(in, KeetsRef.JSON_LIMIT, System.nanoTime() + 60_000_000_000L); }
+            return new JSONObject(new String(json, java.nio.charset.StandardCharsets.UTF_8));
         } catch (Exception e) { return null; } finally { if (c != null) c.disconnect(); }
     }
 

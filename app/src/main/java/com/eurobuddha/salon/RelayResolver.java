@@ -39,8 +39,15 @@ final class RelayResolver {
     }
 
     /** Fetch + decrypt a ref to bytes + mime. Handles both schemes. */
-    static Media resolveBytes(String ref) throws Exception {
-        if (KeetsRef.isRef(ref)) return new Media(KeetsLink.fetch(ref), KeetsRef.parse(ref).mime);
+    static Media resolveBytes(String ref) throws Exception { return resolveBytes(ref, MAX_MEDIA_BYTES); }
+
+    /** As above, refusing anything over {@code cap} bytes before or while downloading it. */
+    private static Media resolveBytes(String ref, long cap) throws Exception {
+        if (KeetsRef.isRef(ref)) {
+            KeetsRef k = KeetsRef.parse(ref);
+            if (k.size > cap) throw new Exception("media too large");
+            return new Media(KeetsLink.fetch(ref), k.mime);
+        }
         // Maxima mesh: the transport does the fetch/verify/decrypt; we just read
         // the mime out of the (base64url) manifest for display.
         if (MaximaLink.isMediaRef(ref)) {
@@ -48,7 +55,7 @@ final class RelayResolver {
                     ref.substring(MaximaLink.MEDIA_PREFIX.length()),
                     Base64.NO_WRAP | Base64.URL_SAFE), StandardCharsets.UTF_8);
             String mime = new JSONObject(json).optString("mime", "application/octet-stream");
-            return new Media(MaximaLink.getMedia(ref), mime);
+            return new Media(MaximaLink.getMedia(ref, cap), mime);
         }
         JSONObject m = manifest(ref);
         String base = m.getString("relay");
@@ -56,13 +63,13 @@ final class RelayResolver {
         byte[] nonce = Hex.from(m.getString("nonce"));
         String mime = m.optString("mime", "application/octet-stream");
         JSONArray chunkids = m.getJSONArray("chunks");
-        if (chunkids.length() > MAX_MEDIA_CHUNKS || m.optLong("size", 0) > MAX_MEDIA_BYTES)
+        if (chunkids.length() > MAX_MEDIA_CHUNKS || m.optLong("size", 0) > cap)
             throw new Exception("relay media too large");
         ByteArrayOutputStream cipher = new ByteArrayOutputStream();
         for (int i = 0; i < chunkids.length(); i++) {
             byte[] c = RelayBlob.getChunk(base, chunkids.optString(i));
             cipher.write(c, 0, c.length);
-            if (cipher.size() > MAX_MEDIA_BYTES + 4096) throw new Exception("relay media exceeded cap");
+            if (cipher.size() > cap + 4096) throw new Exception("relay media exceeded cap");
         }
         byte[] c = cipher.toByteArray();
         if (c.length < SecretBox.MACBYTES) throw new Exception("relay media too short");
@@ -72,8 +79,11 @@ final class RelayResolver {
         return new Media(out, mime);
     }
 
+    /** A profile.json: capped at the Keets profile limit on every transport. */
     static JSONObject resolveJson(String ref) throws Exception {
-        return new JSONObject(new String(resolveBytes(ref).bytes, StandardCharsets.UTF_8));
+        byte[] json = resolveBytes(ref, KeetsRef.JSON_LIMIT).bytes;
+        if (json.length > KeetsRef.JSON_LIMIT) throw new Exception("profile too large");
+        return new JSONObject(new String(json, StandardCharsets.UTF_8));
     }
 
     /** Decrypt to a cache file (VideoView / MediaPlayer need a path/Uri, not bytes). */

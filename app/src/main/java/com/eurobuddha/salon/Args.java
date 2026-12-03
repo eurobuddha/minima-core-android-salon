@@ -41,11 +41,15 @@ final class Args {
         return true;
     }
 
+    static final int MAX_COMMAND_CHARS = 256_000;
+
     /** Transport backstop: a command the node would split into several ({@code ;}) or
      *  whose parameters a control character would break is never sent. Callers validate
      *  each value first; this only catches a value someone forgot to validate. */
     static boolean isSafeCommand(String s) {
-        if (s == null || s.isEmpty()) return false;
+        // Minima Core refuses longer commands (MinimaReceiver.MAX_MESSAGE_LEN), and a parcel over
+        // ~1 MB throws TransactionTooLargeException on the main looper before the node sees it.
+        if (s == null || s.isEmpty() || s.length() > MAX_COMMAND_CHARS) return false;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
             if (c == ';' || c < 0x20 || c == 0x7f) return false;

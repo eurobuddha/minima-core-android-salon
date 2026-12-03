@@ -27,6 +27,15 @@ import java.nio.charset.StandardCharsets;
 final class NftProof {
 
     interface Gen { void ok(JSONObject item); void fail(String message); }
+
+    /** A coin can fill a 64 KiB TxPoW (Magic.DEFAULT_TXPOW_SIZE), so a legitimate coinproof with
+     *  embedded StateNFT art reaches ~130,000 hex. 200,000 keeps {@code coincheck data:} under the
+     *  node's 256,000-char command cap and the parcel (~400 KB) far below the ~1 MB crash point. */
+    static final int MAX_PROOF_HEX = 200_000;
+    /** One level of a signature is a 36-byte key, a 1,092-byte WOTS (SHA3-256, w=8: 34 x 32 bytes)
+     *  and a leaf proof of ~265 bytes, so ~1,393 bytes. TreeKey.MAX_KEY_LEVELS = 8 gives ~11.2 KB,
+     *  ~22,300 hex; wallet keys use 3 levels (~8,400 hex) or 4 in block mode (~11,200 hex). */
+    static final int MAX_SIG_HEX = 32_768;
     interface Verify { void result(boolean verified, String reason, String stateImage); }
     interface Held { void result(boolean held, JSONObject coin); }
 
@@ -61,7 +70,7 @@ final class NftProof {
                     @Override public void onResult(JSONObject e) {
                         JSONObject er = ok(e) ? e.optJSONObject("response") : null;
                         final String proof = text(er, "data");
-                        if (!hexBytes(proof, 1_048_576)) { cb.fail("could not export coin proof"); return; }
+                        if (!hexBytes(proof, MAX_PROOF_HEX)) { cb.fail("could not export coin proof"); return; }
                         node.cmd("scripts address:" + address, new NodeApi.Cb() {
                             @Override public void onResult(JSONObject s) {
                                 JSONObject sr = ok(s) ? firstObj(s.opt("response")) : null;
@@ -72,7 +81,7 @@ final class NftProof {
                                     @Override public void onResult(JSONObject sg) {
                                         if (!ok(sg)) { cb.fail("signing failed (is your node unlocked?)"); return; }
                                         String sig = text(sg, "response");
-                                        if (!hexBytes(sig, 1_048_576)) { cb.fail("no signature returned"); return; }
+                                        if (!hexBytes(sig, MAX_SIG_HEX)) { cb.fail("no signature returned"); return; }
                                         try {
                                             JSONObject item = new JSONObject();
                                             item.put("tokenid", tokenid); item.put("coinid", coinid);
@@ -99,7 +108,7 @@ final class NftProof {
         final String tokenid = text(item, "tokenid"), coinid = text(item, "coinid"), proof = text(item, "coinproof"),
                 script = text(item, "script"), pk = text(item, "publickey"), sig = text(item, "sig");
         if (!safeId(tokenid) || !safeId(coinid) || !safeId(pk) || !validBinding(bindHex)
-                || !hexBytes(proof, 1_048_576) || !hexBytes(sig, 1_048_576)) {
+                || !hexBytes(proof, MAX_PROOF_HEX) || !hexBytes(sig, MAX_SIG_HEX)) {
             cb.result(false, "incomplete proof", ""); return;
         }
         if (!simpleScript(script, pk)) { cb.result(false, "key doesn't control the coin", ""); return; }
