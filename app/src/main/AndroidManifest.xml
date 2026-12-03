@@ -10,7 +10,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- signature-level: only family-signed apps can hold it -->
+    <!-- signature-level: only family-signed apps can hold it. Defined by Maxima only (if Salon
+         defined it, uninstalling Salon could drop it and break pairing family-wide); the DELIVER
+         path checks at runtime that Maxima, family-signed, is the one that defined it. -->
     <uses-permission android:name="com.eurobuddha.maxima.app.permission.USE_MAXIMA" />
 
     <!-- cleartext ONLY so a self-hosted kubo IPFS API on the LAN

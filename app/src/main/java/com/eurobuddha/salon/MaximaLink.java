@@ -160,16 +160,13 @@ final class MaximaLink {
         prefs(ctx).edit().putBoolean("addr_dirty", false).apply();
     }
 
+    /** Maxima is installed AND genuine (defines USE_MAXIMA, family-signed). An app that only
+     *  carries the package name is "not installed": Salon never sends it a DM, media or a grant. */
     static boolean isInstalled(Context ctx) {
-        try {
-            ctx.getPackageManager().getPackageInfo(MAXIMA_PKG, 0);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
+        return MaximaLinkReceiver.maximaIsGenuine(ctx);
     }
 
-    /** Can we send over Maxima right now (installed + user-approved)? */
+    /** Can we send over Maxima right now (genuine Maxima installed + user-approved)? */
     static boolean isReady(Context ctx) {
         return isInstalled(ctx) && isApproved(ctx);
     }
@@ -199,7 +196,7 @@ final class MaximaLink {
                 late.onFailed("maxima timeout");
             }
         }, 25_000);
-        send(ctx, ACTION_SEND, i -> {
+        boolean sent = send(ctx, ACTION_SEND, i -> {
             i.putExtra(X_REQID, reqId);
             i.putExtra(X_TO, first);
             i.putExtra(X_APPLICATION, APPLICATION);
@@ -207,6 +204,7 @@ final class MaximaLink {
             // ride inside the sealed JSON, so the blob stays small either way.)
             i.putExtra(X_DATA, sealedHex.startsWith("0x") ? sealedHex : "0x" + sealedHex);
         });
+        if (!sent && PENDING_SENDS.remove(reqId) != null) cb.onFailed(NOT_GENUINE);   // the coin path takes over
     }
 
     // ---------------------------------------------------------------
@@ -273,8 +271,7 @@ final class MaximaLink {
             i.setDataAndType(uri, zMime == null ? "application/octet-stream" : zMime);
             i.putExtra(X_DATA_URI, uri);
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            ctx.grantUriPermission(MAXIMA_PKG, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            ctx.sendBroadcast(i);
+            if (!broadcast(ctx, i, uri)) throw new Exception(NOT_GENUINE);
 
             if (!w.latch.await(90, java.util.concurrent.TimeUnit.SECONDS)) {
                 throw new Exception("maxima media put timeout");
@@ -314,7 +311,7 @@ final class MaximaLink {
             i.putExtra(X_REQID, reqId);
             i.putExtra(X_OP, "get");
             i.putExtra(X_DATA, manifestJson);
-            ctx.sendBroadcast(i);
+            if (!broadcast(ctx, i, null)) throw new Exception(NOT_GENUINE);
             if (!w.latch.await(Math.max(0, ImageLoader.leftMs(deadline, 90_000)), java.util.concurrent.TimeUnit.MILLISECONDS))
                 throw new Exception("maxima media get timeout");
         } finally {
@@ -374,13 +371,27 @@ final class MaximaLink {
         void fill(Intent i);
     }
 
-    private static void send(Context ctx, String action, Filler filler) {
+    private static boolean send(Context ctx, String action, Filler filler) {
         Intent i = new Intent(action);
         i.setPackage(MAXIMA_PKG);
         i.putExtra(X_PACKAGE, ctx.getPackageName());
         i.putExtra(X_CLASS, RECEIVER);
         filler.fill(i);
+        return broadcast(ctx, i, null);
+    }
+
+    static final String NOT_GENUINE = "Maxima is not the family-signed app";
+
+    /** The one exit for everything Salon sends Maxima: re-checks genuineness at the moment of
+     *  sending, then grants {@code readGrant} (if any) and broadcasts. False = nothing sent or granted. */
+    private static boolean broadcast(Context ctx, Intent i, android.net.Uri readGrant) {
+        if (!isInstalled(ctx)) {
+            android.util.Log.w(MaximaLinkReceiver.SPOOL_TAG, "refused to send " + i.getAction() + ": " + NOT_GENUINE);
+            return false;
+        }
+        if (readGrant != null) ctx.grantUriPermission(MAXIMA_PKG, readGrant, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         ctx.sendBroadcast(i);
+        return true;
     }
 
     private static SharedPreferences prefs(Context ctx) {

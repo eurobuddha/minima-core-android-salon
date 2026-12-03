@@ -27,15 +27,25 @@ public class MaximaLinkReceiver extends BroadcastReceiver {
         final Context app = ctx.getApplicationContext();
         switch (action) {
             case MaximaLink.ACTION_RESPONSE:
+                // Pairing, DM-send and mesh-media replies: same owner + signer check as DELIVER.
+                // Refusing here returns at once, which finishes the broadcast.
+                if (!maximaIsGenuine(app)) {
+                    android.util.Log.w(SPOOL_TAG, "refused a Maxima response: " + USE_MAXIMA
+                            + " is not defined by " + MaximaLink.MAXIMA_PKG + " signed with the family key");
+                    return;
+                }
                 handleResponse(app, intent);
                 return;
             case MaximaLink.ACTION_DELIVER:
-                // Spooled to disk now (never dropped), processed in order by one worker:
-                // libsodium + SQLite would blow the broadcast ANR budget here.
-                if (spool(app, intent)) drain(app);
+                receiveDelivery(app, intent, goAsync());
                 return;
             case MaximaLink.ACTION_EVENT:
                 // Hosts changed = our reachable addresses may have moved.
+                if (!maximaIsGenuine(app)) {
+                    android.util.Log.w(SPOOL_TAG, "refused a Maxima event: " + USE_MAXIMA
+                            + " is not defined by " + MaximaLink.MAXIMA_PKG + " signed with the family key");
+                    return;
+                }
                 MaximaLink.connect(app);
                 return;
             default:
@@ -104,9 +114,53 @@ public class MaximaLinkReceiver extends BroadcastReceiver {
     static final long MAX_SPOOL_BYTES = 8L * 1024 * 1024;
     private static final Object SPOOL_LOCK = new Object();
     private static final java.util.concurrent.atomic.AtomicLong SPOOL_SEQ = new java.util.concurrent.atomic.AtomicLong();
-    private static final java.util.concurrent.atomic.AtomicBoolean DRAINING = new java.util.concurrent.atomic.AtomicBoolean();
-    /** One thread. At most one drain task is queued at a time (DRAINING), so the queue stays tiny. */
+    private static final java.util.concurrent.atomic.AtomicBoolean DRAIN_QUEUED = new java.util.concurrent.atomic.AtomicBoolean();
+    /** Longest one drain pass runs before it yields (re-queueing the rest), so a backlog never
+     *  holds a delivery's broadcast for long. */
+    static final long DRAIN_PASS_MS = 5_000;
+    /** One thread, FIFO: each delivery's spool write, then a drain pass. The queue holds at most
+     *  one task per delivery Android has handed us (it waits for finish() before the next
+     *  broadcast to this receiver) plus at most one queued drain (DRAIN_QUEUED). */
     private static final java.util.concurrent.ExecutorService SPOOL_WORKER = java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    /** Off the main thread: copies the delivery (content:// included) into the spool, runs a
+     *  drain pass, and only then finishes the broadcast, so the process stays alive until this
+     *  DM is stored and notified even if the app was cached. */
+    static void receiveDelivery(Context ctx, Intent intent, PendingResult pr) {
+        SPOOL_WORKER.execute(() -> {
+            try {
+                if (!maximaIsGenuine(ctx)) {
+                    android.util.Log.w(SPOOL_TAG, "refused a Maxima delivery: " + USE_MAXIMA
+                            + " is not defined by " + MaximaLink.MAXIMA_PKG + " signed with the family key");
+                    return;
+                }
+                if (spool(ctx, intent)) drainPass(ctx);
+            } catch (Throwable ignored) {
+            } finally {
+                if (pr != null) pr.finish();
+            }
+        });
+    }
+
+    static final String USE_MAXIMA = "com.eurobuddha.maxima.app.permission.USE_MAXIMA";
+    /** SHA-256 of the Minima family release certificate. Not final: tests sign their fake Maxima with another. */
+    static String familyCertSha256 = "eca1383c9d27683a281fbe6355356267877dc2dd14d963d7cc289ca0700e517f";
+
+    /** True only if USE_MAXIMA, which guards this receiver, was defined by the Maxima app and that
+     *  app is signed with the family key (key-rotation lineage included). Salon doesn't define the
+     *  permission itself, so this stops an app that defined the name first (permission squatting)
+     *  from feeding us DMs, and an app merely NAMED like Maxima from receiving anything we send
+     *  ({@link MaximaLink#isInstalled} is this check). Fail-closed: any error is "not genuine". */
+    static boolean maximaIsGenuine(Context ctx) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            return MaximaLink.MAXIMA_PKG.equals(pm.getPermissionInfo(USE_MAXIMA, 0).packageName)
+                    && pm.hasSigningCertificate(MaximaLink.MAXIMA_PKG, Hex.from(familyCertSha256),
+                            android.content.pm.PackageManager.CERT_INPUT_SHA256);
+        } catch (Exception notThere) {
+            return false;
+        }
+    }
 
     static java.io.File spoolDir(Context ctx) { return new java.io.File(ctx.getFilesDir(), "maxima-spool"); }
 
@@ -150,25 +204,29 @@ public class MaximaLinkReceiver extends BroadcastReceiver {
         return true;
     }
 
-    /** Processes every spooled delivery, oldest first, on the single spool worker. */
+    /** Queues a drain pass on the spool worker (at most one waiting). */
     static void drain(Context ctx) {
-        if (!DRAINING.compareAndSet(false, true)) return;
-        SPOOL_WORKER.execute(() -> {
-            try {
-                java.io.File[] files;
-                while ((files = spoolDir(ctx).listFiles((d, n) -> n.endsWith(".dm"))) != null && files.length > 0) {
-                    java.util.Arrays.sort(files);
-                    for (java.io.File f : files) {
-                        try { deliver(ctx, f); } catch (Throwable ignored) { }   // one bad record never stalls the rest
-                        synchronized (SPOOL_LOCK) { f.delete(); }
-                    }
-                }
-            } finally {
-                DRAINING.set(false);
-                java.io.File[] left = spoolDir(ctx).listFiles((d, n) -> n.endsWith(".dm"));
-                if (left != null && left.length > 0) drain(ctx);   // spooled after the last listing
-            }
-        });
+        if (!DRAIN_QUEUED.compareAndSet(false, true)) return;
+        SPOOL_WORKER.execute(() -> { DRAIN_QUEUED.set(false); drainPass(ctx); });
+    }
+
+    /** On the spool worker: removes orphaned *.tmp (a write cut off by a crash), then processes
+     *  spooled deliveries oldest first for up to {@link #DRAIN_PASS_MS}, re-queueing any rest. */
+    private static void drainPass(Context ctx) {
+        java.io.File dir = spoolDir(ctx);
+        synchronized (SPOOL_LOCK) {   // spool() writes and renames its tmp inside this lock, so any tmp seen here is orphaned
+            java.io.File[] tmps = dir.listFiles((d, n) -> n.endsWith(".tmp"));
+            if (tmps != null) for (java.io.File t : tmps) t.delete();
+        }
+        long until = System.nanoTime() + DRAIN_PASS_MS * 1_000_000L;
+        java.io.File[] files = dir.listFiles((d, n) -> n.endsWith(".dm"));
+        if (files == null) return;
+        java.util.Arrays.sort(files);
+        for (java.io.File f : files) {
+            if (System.nanoTime() > until) { drain(ctx); return; }
+            try { deliver(ctx, f); } catch (Throwable ignored) { }   // one bad record never stalls the rest
+            synchronized (SPOOL_LOCK) { f.delete(); }
+        }
     }
 
     private static void deliver(Context ctx, java.io.File f) throws java.io.IOException {

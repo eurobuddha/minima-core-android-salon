@@ -278,6 +278,7 @@ public class UntrustedInputTest {
         Thread caller = new Thread(() -> {
             try (MockedStatic<MaximaLink> link = mockStatic(MaximaLink.class, CALLS_REAL_METHODS)) {
                 link.when(() -> MaximaLink.isReady(any())).thenReturn(true);
+                link.when(() -> MaximaLink.isInstalled(any())).thenReturn(true);   // genuine Maxima: the send gate passes
                 out[0] = MaximaLink.getMedia(ref, cap);
             } catch (Throwable t) { out[0] = t; }
         });
